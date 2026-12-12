@@ -10,20 +10,24 @@ saving images one by one by hand.
 pip install -r requirements.txt
 ```
 
-## Usage
+## Scripts
+
+### comic2pdf.py — gedecomix.com (Madara, `porncomic` URLs)
 
 ```bash
-# all chapters
 python comic2pdf.py https://gedecomix.com/porncomic/velamma-all-episodes-comics/
-
-# a specific range, saved somewhere else
-python comic2pdf.py <series-url> --chapters 1-10,15 --out ~/comics
-
-# keep page images instead of building PDFs
-python comic2pdf.py <series-url> --images-only
+python comic2pdf.py <series-url> --chapters 1-10,15,100.1 --out ~/comics
 ```
 
-Output layout:
+### mangadistrict_dl.py — mangadistrict.com (Madara, `series` URLs, progressive image loading)
+
+```bash
+python mangadistrict_dl.py https://mangadistrict.com/series/the-national-length-crisis/
+python mangadistrict_dl.py <series-url> --chapters 1-5,12 --out ~/comics
+```
+
+Both scripts accept `--out`, `--chapters`, `--delay` and `--images-only` and share
+the same output layout:
 
 ```
 output/<series-slug>/001-<chapter-slug>.pdf
