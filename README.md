@@ -64,10 +64,14 @@ Extra features over the Python scripts:
   any N further leading images if a series has a different layout.
 - **`--single-pdf`** — combines every downloaded chapter into one PDF
   (`output/<series-slug>/<series-slug>.pdf`) instead of one PDF per chapter.
-  Note: the whole document is held in memory until save, so for very long
-  series run it in `--chapters` batches if RAM is tight.
+  Pages are streamed to disk as they are downloaded (JPEG pass-through,
+  no re-encoding), so memory stays flat regardless of series length.
 - Chapter list parsing covers both the new `mtp-ch-*` theme and the classic
   Madara markup; pages are matched at exact pixel size (no scaling loss).
+- Note: on mangadistrict each chapter is stored by the site as **two
+  long-strip images** (e.g. 1440×10000 px) that contain all the panels —
+  seeing 2 pages per chapter in the PDF is correct, the CDN returns 404 for
+  any further page number.
 
 ## Features
 

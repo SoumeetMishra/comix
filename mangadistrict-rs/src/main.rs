@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
-use printpdf::{Op, PdfDocument, PdfPage, PdfSaveOptions, RawImage, XObjectTransform};
 use regex::Regex;
 use reqwest::blocking::Client;
 use scraper::{Html, Selector};
+
+mod pdf;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
@@ -103,17 +104,17 @@ fn main() -> Result<()> {
     let out_dir = std::path::Path::new(&args.out).join(&series_slug);
     std::fs::create_dir_all(&out_dir)?;
 
-    let mut combined = if args.single_pdf {
-        Some(PdfDocument::new(&series_slug))
-    } else {
-        None
-    };
     let single_path = out_dir.join(format!("{series_slug}.pdf"));
-    if let (Some(_), true) = (&combined, single_path.exists() && single_path.metadata()?.len() > 1024)
-    {
+    if args.single_pdf && single_path.exists() && single_path.metadata()?.len() > 1024 {
         println!("Combined PDF already exists at {} — nothing to do.", single_path.display());
         return Ok(());
     }
+
+    let mut combined = if args.single_pdf {
+        Some(pdf::PdfWriter::create(&single_path)?)
+    } else {
+        None
+    };
 
     let mut failed = Vec::new();
     let total = chapters.len();
@@ -134,19 +135,17 @@ fn main() -> Result<()> {
         match download_chapter(&client, chapter, &args) {
             Ok(page_images) => {
                 println!("    {} pages", page_images.len());
-                if let Some(doc) = combined.as_mut() {
-                    if let Err(error) = add_pdf_pages(doc, &page_images) {
+                if let Some(writer) = combined.as_mut() {
+                    if let Err(error) = append_chapter(writer, &page_images) {
                         println!("    FAILED: {error:#}");
                         failed.push(chapter.title.clone());
                         continue;
                     }
                     println!("    added to combined PDF");
                 } else {
-                    let mut doc = PdfDocument::new(&chapter.title);
-                    add_pdf_pages(&mut doc, &page_images)?;
-                    let bytes = doc.save(&PdfSaveOptions::default(), &mut Vec::new());
-                    std::fs::write(&pdf_path, bytes)
-                        .with_context(|| format!("writing {}", pdf_path.display()))?;
+                    let mut writer = pdf::PdfWriter::create(&pdf_path)?;
+                    append_chapter(&mut writer, &page_images)?;
+                    writer.finish()?;
                     println!("    -> {}", pdf_path.display());
                 }
                 thread::sleep(Duration::from_secs_f64(args.delay));
@@ -158,10 +157,8 @@ fn main() -> Result<()> {
         }
     }
 
-    if let Some(doc) = combined {
-        let bytes = doc.save(&PdfSaveOptions::default(), &mut Vec::new());
-        std::fs::write(&single_path, bytes)
-            .with_context(|| format!("writing {}", single_path.display()))?;
+    if let Some(writer) = combined {
+        writer.finish()?;
         println!("\nCombined PDF -> {}", single_path.display());
     }
 
@@ -204,37 +201,9 @@ fn download_chapter(client: &Client, chapter: &Chapter, args: &Args) -> Result<V
     Ok(images)
 }
 
-fn add_pdf_pages(doc: &mut PdfDocument, page_images: &[Vec<u8>]) -> Result<()> {
+fn append_chapter(writer: &mut pdf::PdfWriter, page_images: &[Vec<u8>]) -> Result<()> {
     for bytes in page_images {
-        let decoded = image::load_from_memory(bytes).context("decoding page image")?;
-        let rgb = decoded.to_rgb8();
-        let (width, height) = (rgb.width(), rgb.height());
-
-        let mut jpeg = Vec::new();
-        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92);
-        image::DynamicImage::ImageRgb8(rgb)
-            .write_with_encoder(encoder)
-            .context("re-encoding page image")?;
-
-        let mut warnings = Vec::new();
-        let raw = RawImage::decode_from_bytes(&jpeg, &mut warnings)
-            .map_err(|error| anyhow!("PDF image registration failed: {error}"))?;
-        let image_id = doc.add_image(&raw);
-
-        let ops = vec![Op::UseXobject {
-            id: image_id,
-            transform: XObjectTransform {
-                translate_x: Some(printpdf::Pt(0.0).into()),
-                translate_y: Some(printpdf::Pt(0.0).into()),
-                dpi: Some(72.0),
-                ..Default::default()
-            },
-        }];
-        doc.pages.push(PdfPage::new(
-            printpdf::Mm(width as f32 * 25.4 / 72.0),
-            printpdf::Mm(height as f32 * 25.4 / 72.0),
-            ops,
-        ));
+        writer.add_page(bytes)?;
     }
     Ok(())
 }
