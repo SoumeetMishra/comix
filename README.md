@@ -26,6 +26,17 @@ python mangadistrict_dl.py https://mangadistrict.com/series/the-national-length-
 python mangadistrict_dl.py <series-url> --chapters 1-5,12 --out ~/comics
 ```
 
+### manganato_dl.py — manganato.gg (JS-rendered chapter list via JSON API, Cloudflare via cloudscraper)
+
+```bash
+python manganato_dl.py https://www.manganato.gg/manga/one-piece
+python manganato_dl.py <series-url> --chapters 1-20,100.5 --out ~/manga
+```
+
+The chapter list is fetched from the site's JSON API (28 paginated API calls
+for 1388 chapters), so no headless browser is needed. If Cloudflare hard-blocks
+your IP, the script retries with backoff and reports it clearly.
+
 Both scripts accept `--out`, `--chapters`, `--delay` and `--images-only` and share
 the same output layout:
 
