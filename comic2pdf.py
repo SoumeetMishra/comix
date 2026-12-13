@@ -27,6 +27,7 @@ from urllib.parse import urljoin, urlparse
 import img2pdf
 import requests
 from bs4 import BeautifulSoup
+from PIL import Image
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -84,12 +85,19 @@ def get_chapters(session, series_url):
     """Return chapters as [(sort_number, title, absolute_url), ...] oldest first."""
     soup = BeautifulSoup(fetch(session, series_url).text, "lxml")
 
-    chapter_links = soup.select("li.wp-manga-chapter a") or soup.select(
-        ".wp-manga-chapter a"
-    ) or soup.select("ul.sub-chap a")
+    chapter_links = (
+        soup.select("a.mc-chapter__link")
+        or soup.select("li.wp-manga-chapter a")
+        or soup.select(".wp-manga-chapter a")
+        or soup.select("ul.sub-chap a")
+    )
 
     if not chapter_links:
-        chapter_links = lazy_load_chapters(session, series_url, soup)
+        try:
+            chapter_links = lazy_load_chapters(session, series_url, soup)
+        except requests.RequestException as error:
+            print(f"    ! chapter-list fallback failed: {error}", file=sys.stderr)
+            chapter_links = []
 
     if not chapter_links:
         raise RuntimeError(
@@ -156,7 +164,8 @@ def get_page_images(session, chapter_url):
     """Extract ordered page-image URLs from a reader page."""
     soup = BeautifulSoup(fetch(session, chapter_url).text, "lxml")
     containers = (
-        soup.select("div.reading-content img")
+        soup.select("img.mc-rpage__img")
+        or soup.select("div.reading-content img")
         or soup.select("div.page-break img")
         or soup.select("div.read-container img")
     )
@@ -209,9 +218,25 @@ def download_images(session, image_urls, tmp_dir):
     return files
 
 
+NEEDS_FLATTEN = (".webp", ".gif", ".bmp", ".tif", ".tiff")
+
+
 def images_to_pdf(image_files, pdf_path):
+    inputs = []
+    flattened = []
+    for path in image_files:
+        if path.suffix.lower() in NEEDS_FLATTEN:
+            flat = path.with_suffix(".jpg")
+            with Image.open(path) as image:
+                image.convert("RGB").save(flat, format="JPEG", quality=92)
+            inputs.append(str(flat))
+            flattened.append(flat)
+        else:
+            inputs.append(str(path))
     with open(pdf_path, "wb") as handle:
-        handle.write(img2pdf.convert([str(path) for path in image_files]))
+        handle.write(img2pdf.convert(inputs))
+    for flat in flattened:
+        flat.unlink(missing_ok=True)
 
 
 def clean_up(image_files):
