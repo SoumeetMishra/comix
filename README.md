@@ -46,6 +46,29 @@ output/<series-slug>/002-<chapter-slug>.pdf
 ...
 ```
 
+### mangadistrict-rs — Rust port (mangadistrict.com)
+
+Requires Rust (`cargo build --release`); the binary is
+`mangadistrict-rs/target/release/mangadistrict-rs`.
+
+```bash
+cargo build --release
+./target/release/mangadistrict-rs <series-url> [--out DIR] [--chapters SPEC]
+                                [--delay SECS] [--skip-first N] [--single-pdf]
+```
+
+Extra features over the Python scripts:
+
+- **Poster-page fix** — the site injects a site-wide poster image before the
+  real chapter pages; it is filtered automatically, and `--skip-first N` drops
+  any N further leading images if a series has a different layout.
+- **`--single-pdf`** — combines every downloaded chapter into one PDF
+  (`output/<series-slug>/<series-slug>.pdf`) instead of one PDF per chapter.
+  Note: the whole document is held in memory until save, so for very long
+  series run it in `--chapters` batches if RAM is tight.
+- Chapter list parsing covers both the new `mtp-ch-*` theme and the classic
+  Madara markup; pages are matched at exact pixel size (no scaling loss).
+
 ## Features
 
 - **One PDF per chapter** — pages are downloaded in order and stitched losslessly with `img2pdf` (no re-encoding, keeps original image quality).
