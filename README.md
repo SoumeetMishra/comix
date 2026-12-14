@@ -54,11 +54,16 @@ Requires Rust (`cargo build --release`); the binary is
 ```bash
 cargo build --release
 ./target/release/mangadistrict-rs <series-url> [--out DIR] [--chapters SPEC]
-                                [--delay SECS] [--skip-first N] [--single-pdf]
+                                [--delay SECS] [--skip-first N] [--single-pdf] [--jobs N]
 ```
 
 Extra features over the Python scripts:
 
+- **Parallel downloads** — `--jobs N` (default 4) worker threads fetch chapter
+  pages and download images concurrently while the PDF writer assembles
+  finished chapters in order; downloads and PDF creation overlap. The delay
+  (`--delay`) is applied per worker, so keep it at `1` to stay polite, or
+  lower it together with a higher `--jobs` for faster runs.
 - **Poster-page fix** — the site injects a site-wide poster image before the
   real chapter pages; it is filtered automatically, and `--skip-first N` drops
   any N further leading images if a series has a different layout.

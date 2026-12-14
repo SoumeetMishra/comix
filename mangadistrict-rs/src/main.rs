@@ -1,7 +1,16 @@
 //! Download all chapters of a comic from mangadistrict.com (Madara/WP-Manga)
 //! and assemble each chapter into its own PDF — or every chapter combined
 //! into a single PDF with `--single-pdf`.
+//!
+//! Work is pipelined: a pool of `--jobs` worker threads fetches chapter pages
+//! and downloads their images concurrently, while the main thread assembles
+//! PDFs from finished downloads. Pages are streamed to disk as they arrive,
+//! so memory stays flat no matter how many chapters are combined.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -54,7 +63,7 @@ struct Args {
     /// Only these chapters, e.g. '1-10,15' (default: all)
     #[arg(long)]
     chapters: Option<String>,
-    /// Seconds between chapter requests
+    /// Seconds between chapter requests (per worker)
     #[arg(long, default_value_t = 1.0)]
     delay: f64,
     /// Skip the first N page images of every chapter (e.g. a site poster page)
@@ -63,6 +72,9 @@ struct Args {
     /// Combine all downloaded chapters into a single PDF
     #[arg(long)]
     single_pdf: bool,
+    /// Parallel download workers
+    #[arg(long, default_value_t = 4)]
+    jobs: usize,
 }
 
 #[derive(Clone)]
@@ -72,8 +84,34 @@ struct Chapter {
     url: String,
 }
 
+#[derive(Clone)]
+struct Task {
+    index: usize,
+    chapter: Chapter,
+    pdf_path: std::path::PathBuf,
+}
+
+enum Outcome {
+    Done {
+        index: usize,
+        title: String,
+        images: Vec<Vec<u8>>,
+    },
+    Failed {
+        title: String,
+        error: String,
+    },
+}
+
+static PRINT_LOCK: Mutex<()> = Mutex::new(());
+
+fn print_line(message: &str) {
+    let _guard = PRINT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    println!("{message}");
+}
+
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let args = Arc::new(Args::parse());
     let wanted = args
         .chapters
         .as_deref()
@@ -98,7 +136,6 @@ fn main() -> Result<()> {
     if chapters.is_empty() {
         bail!("no chapters matched the selection");
     }
-    println!("Downloading {} chapter(s).\n", chapters.len());
 
     let series_slug = slug_of(&args.series_url);
     let out_dir = std::path::Path::new(&args.out).join(&series_slug);
@@ -110,50 +147,109 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let mut tasks = Vec::new();
+    for (index, chapter) in chapters.iter().enumerate() {
+        let safe_slug = safe_name(&slug_of(&chapter.url));
+        let stem = format!("{:03}-{}", index + 1, safe_slug);
+        let pdf_path = out_dir.join(format!("{stem}.pdf"));
+
+        if !args.single_pdf
+            && pdf_path.exists()
+            && pdf_path.metadata().map(|m| m.len()).unwrap_or(0) > 1024
+        {
+            print_line(&format!("[{}/{}] {}: PDF already exists, skipping", index + 1, chapters.len(), chapter.title));
+            continue;
+        }
+        tasks.push(Task {
+            index,
+            chapter: chapter.clone(),
+            pdf_path,
+        });
+    }
+    if tasks.is_empty() {
+        println!("Nothing to do — all PDFs already exist.");
+        return Ok(());
+    }
+
     let mut combined = if args.single_pdf {
         Some(pdf::PdfWriter::create(&single_path)?)
     } else {
         None
     };
 
+    println!(
+        "Downloading {} chapter(s) with {} worker(s).\n",
+        tasks.len(),
+        args.jobs
+    );
+    let total = tasks.len();
+    let (sender, receiver) = mpsc::channel::<Outcome>();
+
+    let task_list = Arc::new(Mutex::new(tasks));
+    let next_task = Arc::new(AtomicUsize::new(0));
+    let mut workers = Vec::new();
+    for _ in 0..args.jobs {
+        let task_list = Arc::clone(&task_list);
+        let cursor = Arc::clone(&next_task);
+        let sender = sender.clone();
+        let client = client.clone();
+        let args = Arc::clone(&args);
+        let total = total;
+        workers.push(thread::spawn(move || loop {
+            let Some(task) = claim_task(&task_list, &cursor) else { break };
+            let outcome = download_task(&client, &task, &args, total);
+            if sender.send(outcome).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_secs_f64(args.delay));
+        }));
+    }
+    drop(sender);
+
+    let mut pending: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut next_index = 0;
     let mut failed = Vec::new();
-    let total = chapters.len();
-    for (index, chapter) in chapters.iter().enumerate() {
-        let safe_slug = safe_name(&slug_of(&chapter.url));
-        let stem = format!("{:03}-{}", index + 1, safe_slug);
-        let pdf_path = out_dir.join(format!("{stem}.pdf"));
+    let mut received = 0usize;
 
-        if combined.is_none()
-            && pdf_path.exists()
-            && pdf_path.metadata().map(|m| m.len()).unwrap_or(0) > 1024
-        {
-            println!("[{}/{}] {}: PDF already exists, skipping", index + 1, total, chapter.title);
-            continue;
-        }
-
-        println!("[{}/{}] {}", index + 1, total, chapter.title);
-        match download_chapter(&client, chapter, &args) {
-            Ok(page_images) => {
-                println!("    {} pages", page_images.len());
+    for outcome in receiver {
+        received += 1;
+        match outcome {
+            Outcome::Done { index, title, images } => {
+                print_line(&format!("[{}/{}] {}: {} pages", index + 1, total, title, images.len()));
                 if let Some(writer) = combined.as_mut() {
-                    if let Err(error) = append_chapter(writer, &page_images) {
-                        println!("    FAILED: {error:#}");
-                        failed.push(chapter.title.clone());
-                        continue;
+                    pending.insert(index, images);
+                    while let Some(ready) = pending.remove(&next_index) {
+                        if let Err(error) = append_chapter(writer, &ready) {
+                            print_line(&format!("    FAILED: {error:#}"));
+                            failed.push(format!("task {}", next_index + 1));
+                        }
+                        next_index += 1;
                     }
-                    println!("    added to combined PDF");
-                } else {
-                    let mut writer = pdf::PdfWriter::create(&pdf_path)?;
-                    append_chapter(&mut writer, &page_images)?;
-                    writer.finish()?;
-                    println!("    -> {}", pdf_path.display());
+                } else if let Some(task) = find_task(&task_list, index) {
+                    let mut writer = match pdf::PdfWriter::create(&task.pdf_path) {
+                        Ok(writer) => writer,
+                        Err(error) => {
+                            print_line(&format!("    FAILED: {error:#}"));
+                            failed.push(title);
+                            continue;
+                        }
+                    };
+                    match append_chapter(&mut writer, &images).and_then(|()| writer.finish()) {
+                        Ok(()) => print_line(&format!("    -> {}", task.pdf_path.display())),
+                        Err(error) => {
+                            print_line(&format!("    FAILED: {error:#}"));
+                            failed.push(title);
+                        }
+                    }
                 }
-                thread::sleep(Duration::from_secs_f64(args.delay));
             }
-            Err(error) => {
-                println!("    FAILED: {error:#}");
-                failed.push(chapter.title.clone());
+            Outcome::Failed { title, error, .. } => {
+                print_line(&format!("    FAILED: {error}"));
+                failed.push(title);
             }
+        }
+        if received == total {
+            break;
         }
     }
 
@@ -174,6 +270,38 @@ fn main() -> Result<()> {
             println!("  - {title}");
         }
         std::process::exit(1);
+    }
+}
+
+fn claim_task(
+    task_list: &Mutex<Vec<Task>>,
+    cursor: &AtomicUsize,
+) -> Option<Task> {
+    let guard = task_list.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = cursor.fetch_add(1, Ordering::SeqCst);
+    guard.get(index).cloned()
+}
+
+fn find_task(task_list: &Mutex<Vec<Task>>, index: usize) -> Option<Task> {
+    let guard = task_list.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .iter()
+        .find(|task| task.index == index)
+        .cloned()
+}
+
+fn download_task(client: &Client, task: &Task, args: &Args, total: usize) -> Outcome {
+    print_line(&format!("[{}/{}] {} — fetching", task.index + 1, total, task.chapter.title));
+    match download_chapter(client, &task.chapter, args) {
+        Ok(images) => Outcome::Done {
+            index: task.index,
+            title: task.chapter.title.clone(),
+            images,
+        },
+        Err(error) => Outcome::Failed {
+            title: task.chapter.title.clone(),
+            error: format!("{error:#}"),
+        },
     }
 }
 
